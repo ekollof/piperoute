@@ -71,8 +71,10 @@ helper. It:
 - writes only saved patches, in one private Store file
   (`presets.json` under the plugin's 0700 state directory, mode 0600), and
   keeps no credentials; saved endpoint identities are validated and resolved
-  to exact current port ids before anything is connected. Ambiguous endpoints
-  are refused rather than guessed;
+  to exact current port ids before anything is connected. Endpoints whose
+  saved application or object identity no longer matches are skipped, never
+  replaced with a same-named client; ambiguous endpoints are refused rather
+  than guessed;
 - treats PipeWire-provided text as untrusted: bounded, sanitised and rendered
   with `Text.PlainText`.
 

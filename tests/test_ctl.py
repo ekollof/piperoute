@@ -145,6 +145,38 @@ try:
 except ctl.SnapshotAmbiguous:
     pass
 
+# A saved discriminator that no longer matches must make the endpoint missing,
+# never fall back to a replacement client with the same node and port names.
+discriminated = json.loads(json.dumps(snapshot))
+discriminated["links"][0]["out"]["app"] = "brave"
+discriminated["links"][0]["out"]["path"] = "Brave:output_0"
+matching_dump = [
+    {"id": 10, "type": "PipeWire:Interface:Node", "info": {"props": {
+        "node.name": "alsa_output.usb-UMC", "media.class": "Audio/Sink"}}},
+    {"id": 20, "type": "PipeWire:Interface:Port", "info": {"props": {
+        "node.id": 10, "port.name": "playback_FL", "port.direction": "in"}}},
+    {"id": 11, "type": "PipeWire:Interface:Node", "info": {"props": {
+        "node.name": "Brave", "media.class": "Stream/Output/Audio",
+        "application.process.binary": "brave"}}},
+    {"id": 22, "type": "PipeWire:Interface:Port", "info": {"props": {
+        "node.id": 11, "port.name": "output_FL", "port.direction": "out",
+        "object.path": "Brave:output_0"}}},
+    {"id": 16, "type": "PipeWire:Interface:Node", "info": {"props": {
+        "node.name": "Brave", "media.class": "Stream/Output/Audio",
+        "application.process.binary": "firefox"}}},
+    {"id": 29, "type": "PipeWire:Interface:Port", "info": {"props": {
+        "node.id": 16, "port.name": "output_FL", "port.direction": "out",
+        "object.path": "Brave:output_0"}}},
+]
+assert ctl.plan_apply(discriminated, matching_dump)["desired"] == [("22", "20")]
+replacement_only = [obj for obj in matching_dump if obj.get("id") not in (11, 22)]
+replacement_plan = ctl.plan_apply(discriminated, replacement_only)
+assert replacement_plan["desired"] == [] and replacement_plan["skipped"] == 1
+stale_path = json.loads(json.dumps(discriminated))
+stale_path["links"][0]["out"]["path"] = "Brave:output_9"
+stale_plan = ctl.plan_apply(stale_path, matching_dump)
+assert stale_plan["desired"] == [] and stale_plan["skipped"] == 1
+
 stored = {"version": 1, "presets": {"demo": {
     "name": "Demo", "savedAt": 1, "snapshot": snapshot}}}
 original_read = ctl.read_presets_from_store

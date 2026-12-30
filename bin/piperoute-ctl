@@ -482,15 +482,15 @@ def resolve_endpoint(endpoint, candidates):
         port for port in candidates
         if port["node"] == endpoint["node"] and port["port"] == endpoint["port"] and port["dir"] == endpoint["dir"]
     ]
-    # Narrow with the stable discriminators we stored, when they still match.
-    # An empty narrowing is ignored rather than turned into a wrong guess: if
-    # more than one candidate remains at the end, the caller refuses it.
+    # Every saved discriminator must still match exactly. If the application
+    # or object path recorded at save time no longer matches, the endpoint is
+    # missing -- never fall back to a replacement client that happens to share
+    # the node and port names, or private audio could reach the wrong app.
+    # More than one remaining candidate is ambiguous and refused by the caller.
     for field in ("mediaClass", "path", "app"):
         wanted = endpoint.get(field, "")
         if wanted:
-            narrowed = [port for port in matches if port[field] == wanted]
-            if narrowed:
-                matches = narrowed
+            matches = [port for port in matches if port[field] == wanted]
     if len(matches) == 1:
         return matches[0]
     if not matches:

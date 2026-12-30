@@ -46,8 +46,9 @@ A full-screen canvas on the monitor you clicked, with:
   it. Loading makes the patch match the saved one: missing links are created,
   links not in the setup are removed, missing `pr_*` virtual devices are
   recreated, and the saved default sink/source are restored when they resolve
-  uniquely. Unavailable endpoints are skipped; ambiguous endpoints are refused
-  rather than guessed.
+  uniquely. Unavailable endpoints are skipped — including when the saved
+  application or object path no longer matches, so a replacement client is
+  never substituted — and ambiguous endpoints are refused rather than guessed.
 - **Toolbar** — Presets, Refresh, `+ Virtual output`, `+ Virtual input`, Close.
   `R` refreshes, `Esc` closes.
 - **Updates** — the canvas re-reads the graph immediately when Quickshell's
