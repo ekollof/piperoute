@@ -68,7 +68,11 @@ helper. It:
   confused;
 - never uses a shell, downloads or executes remote code, opens a socket, or
   makes a network request;
-- keeps no settings, cache or credential files;
+- writes only saved patches, in one private Store file
+  (`presets.json` under the plugin's 0700 state directory, mode 0600), and
+  keeps no credentials; saved endpoint identities are validated and resolved
+  to exact current port ids before anything is connected. Ambiguous endpoints
+  are refused rather than guessed;
 - treats PipeWire-provided text as untrusted: bounded, sanitised and rendered
   with `Text.PlainText`.
 
@@ -87,9 +91,10 @@ The plugin ships no binaries and installs no packages. It relies on:
 ## Removal
 
 `omarchy plugin remove io.github.ekollof.piperoute` deletes the plugin
-directory. Nothing else is installed. Virtual PipeWire nodes created from the
-canvas are ordinary PipeWire objects; remove any that remain with the canvas
-toolbar or `pw-cli destroy`.
+directory. Nothing else is installed. Delete
+`~/.local/state/io.github.ekollof.piperoute/` to remove saved patches.
+Virtual PipeWire nodes created from the canvas are ordinary PipeWire objects;
+remove any that remain with the canvas toolbar or `pw-cli destroy`.
 
 ## Disclosure
 

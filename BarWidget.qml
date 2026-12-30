@@ -34,6 +34,15 @@ BarWidget {
   property string statusText: ""
   property var selectedStream: null
 
+  // Saved patch setups live in the plugin's private Store file. The helper
+  // reads that same file (through the Store helper) only when applying one.
+  property var presetsData: ({ version: 1, presets: ({}) })
+  property var presetList: []
+  property string pendingStoreAction: ""
+  property string pendingPresetName: ""
+  property string pendingPresetKey: ""
+  property var pendingStoreValue: null
+
   property bool popupOpen: false
   property bool graphOpen: false
 
@@ -45,7 +54,7 @@ BarWidget {
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
-  Component.onCompleted: resnapshot()
+  Component.onCompleted: { resnapshot(); presetsStore.read() }
   onPwNodesChanged: { resnapshot(); scheduleGraphRefresh() }
   onPwLinksChanged: { resnapshot(); scheduleGraphRefresh() }
   onDefaultSinkNodeChanged: resnapshot()
@@ -152,6 +161,106 @@ BarWidget {
     if (graphLoader.item) graphLoader.item.applyGraph(graph)
   }
 
+  function refreshPresetList() { presetList = Model.presetList(presetsData) }
+
+  function boundedStoreValue(value) {
+    if (!value || typeof value !== "object" || value.version !== 1
+        || !value.presets || typeof value.presets !== "object") {
+      return ({ version: 1, presets: ({}) })
+    }
+    return { version: 1, presets: value.presets }
+  }
+
+  function clonePresets() {
+    var next = boundedStoreValue(presetsData)
+    var copy = {}
+    for (var key in next.presets) copy[key] = next.presets[key]
+    return { version: 1, presets: copy }
+  }
+
+  function savePreset(name) {
+    var display = Model.safeLabel(name, 40)
+    if (!display) { errorText = strings.t("preset.enterName"); return }
+    pendingPresetName = display
+    pendingPresetKey = Model.presetKey(display)
+    runCtl("snapshot", [])
+  }
+
+  function takeSnapshot(text) {
+    var data
+    try { data = JSON.parse(text) }
+    catch (e) { errorText = strings.t("badSnapshot"); statusText = strings.t("ready"); return }
+    if (!data || data.version !== 1 || !Array.isArray(data.links) || data.links.length > 128
+        || !Array.isArray(data.virtualNodes) || !data.defaults || typeof data.defaults !== "object") {
+      errorText = strings.t("badSnapshot")
+      statusText = strings.t("ready")
+      return
+    }
+    var next = clonePresets()
+    next.presets[pendingPresetKey] = {
+      name: pendingPresetName,
+      savedAt: Date.now(),
+      snapshot: data
+    }
+    pendingStoreAction = "save"
+    pendingStoreValue = next
+    presetsStore.write(next)
+  }
+
+  function applyPreset(key) {
+    var entry = presetsData && presetsData.presets ? presetsData.presets[key] : null
+    if (!entry) { errorText = strings.t("preset.missing"); return }
+    pendingPresetName = Model.safeLabel(entry.name || key, 40) || key
+    pendingPresetKey = key
+    runCtl("apply-snapshot", [String(key).slice(0, 40)])
+  }
+
+  function deletePreset(key) {
+    var entry = presetsData && presetsData.presets ? presetsData.presets[key] : null
+    if (!entry) { errorText = strings.t("preset.missing"); return }
+    pendingPresetName = Model.safeLabel(entry.name || key, 40) || key
+    pendingPresetKey = key
+    var next = clonePresets()
+    delete next.presets[key]
+    pendingStoreAction = "delete"
+    pendingStoreValue = next
+    presetsStore.write(next)
+  }
+
+  function takeStore(result) {
+    if (result.op === "read") {
+      if (result.state === "ok") {
+        presetsData = boundedStoreValue(result.value)
+        refreshPresetList()
+      } else if (result.state === "missing") {
+        presetsData = ({ version: 1, presets: ({}) })
+        refreshPresetList()
+      } else {
+        var readDetail = String(result.reason || "").slice(0, 200)
+        errorText = result.state + (readDetail ? ": " + readDetail : "")
+      }
+      return
+    }
+    if (result.op === "write") {
+      var action = pendingStoreAction
+      if (result.state === "ok") {
+        if (pendingStoreValue) presetsData = pendingStoreValue
+        pendingStoreValue = null
+        refreshPresetList()
+        statusText = action === "delete"
+          ? strings.t("preset.deleted").arg(pendingPresetName)
+          : strings.t("preset.saved").arg(pendingPresetName)
+        errorText = ""
+      } else {
+        var writeDetail = String(result.reason || "").slice(0, 200)
+        errorText = result.state + (writeDetail ? ": " + writeDetail : "")
+        statusText = strings.t("ready")
+        pendingStoreValue = null
+      }
+      pendingStoreAction = ""
+    }
+  }
+
   function finish(result) {
     var action = pendingAction
     var next = queuedAction
@@ -161,6 +270,18 @@ BarWidget {
       var detail = String(result.reason || result.stdout || "").slice(0, 200)
       errorText = result.state + (detail ? ": " + detail : "")
       statusText = strings.t("ready")
+      if (!next && action === "apply-snapshot" && (root.popupOpen || root.graphOpen))
+        root.scheduleGraphRefresh()
+    } else if (action === "snapshot") {
+      takeSnapshot(String(result.stdout || ""))
+    } else if (action === "apply-snapshot") {
+      var skippedMatch = String(result.stdout || "").match(/skipped=([0-9]+)/)
+      var skipped = skippedMatch ? Number(skippedMatch[1]) : 0
+      statusText = skipped > 0
+        ? strings.t("preset.loadedPartial").arg(pendingPresetName).arg(skipped)
+        : strings.t("preset.loaded").arg(pendingPresetName)
+      errorText = ""
+      if (!next && (root.popupOpen || root.graphOpen)) root.refreshGraph()
     } else if (action === "graph") {
       root.lastGraphRefreshMs = Date.now()
       takeGraph(String(result.stdout || ""))
@@ -217,6 +338,7 @@ BarWidget {
     graphOpen = true
     statusText = ""
     errorText = ""
+    presetsStore.read()
     refreshGraph()
   }
 
@@ -224,9 +346,29 @@ BarWidget {
 
   function close() { popupOpen = false }
 
+  Store {
+    id: presetsStore
+    pluginId: "io.github.ekollof.piperoute"
+    name: "presets.json"
+    maxBytes: 1048576
+    schema: ({
+      type: "object",
+      required: ["version", "presets"],
+      additionalProperties: false,
+      properties: {
+        version: { type: "integer", minimum: 1, maximum: 1 },
+        presets: { type: "object", maxProperties: 32 }
+      }
+    })
+    onFinished: result => root.takeStore(result)
+  }
+
   Run {
     id: ctl
     command: []
+    // The helper reads the same Store file when applying a preset; pass the
+    // state base when one is configured so it finds the same directory.
+    environment: Quickshell.env("XDG_STATE_HOME") ? ({ XDG_STATE_HOME: Quickshell.env("XDG_STATE_HOME") }) : ({})
     deadlineMs: 12000
     // pw-dump on a busy graph is larger than the block's 64 KiB default, and
     // a truncated JSON document would make the canvas fail to parse. The
@@ -273,12 +415,17 @@ BarWidget {
       item.opened = Qt.binding(function() { return root.graphOpen })
       item.statusText = Qt.binding(function() { return root.statusText })
       item.errorText = Qt.binding(function() { return root.errorText })
+      item.presets = Qt.binding(function() { return root.presetList })
       item.applyGraph(root.graph)
     }
     Connections {
       target: graphLoader.item
       function onCloseRequested() { root.closeGraph() }
       function onRefreshRequested() { root.refreshGraph() }
+      function onPresetsRequested() { root.presetsStore.read() }
+      function onSavePresetRequested(name) { root.savePreset(name) }
+      function onLoadPresetRequested(key) { root.applyPreset(key) }
+      function onDeletePresetRequested(key) { root.deletePreset(key) }
       function onActionRequested(action, args) { root.runCtl(action, args) }
     }
   }
@@ -295,7 +442,7 @@ BarWidget {
         root.graphOpen = false
         root.errorText = ""
         root.popupOpen = !root.popupOpen
-        if (root.popupOpen) root.refreshGraph()
+        if (root.popupOpen) { presetsStore.read(); root.refreshGraph() }
       }
     }
   }
@@ -351,6 +498,55 @@ BarWidget {
           iconText: "󰌘"
           text: strings.t("action.openGraph")
           onClicked: root.openGraph()
+        }
+
+        PanelSectionHeader {
+          width: parent.width
+          text: strings.t("section.presets").arg(root.presetList.length)
+        }
+        Text {
+          width: parent.width
+          visible: root.presetList.length === 0
+          textFormat: Text.PlainText
+          text: strings.t("preset.none")
+          color: Qt.darker(Commons.Color.popups.text, 1.5)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+        Repeater {
+          model: root.presetList
+          delegate: Item {
+            width: scroller.width
+            height: Math.max(presetRowText.implicitHeight, presetLoadBtn.implicitHeight, presetDeleteBtn.implicitHeight)
+            Text {
+              id: presetRowText
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              width: parent.width - presetLoadBtn.width - presetDeleteBtn.width - Style.space(12)
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              text: modelData.name + "  ·  " + strings.t("preset.links").arg(modelData.links)
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            Button {
+              id: presetLoadBtn
+              anchors.right: presetDeleteBtn.left
+              anchors.rightMargin: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              text: strings.t("action.loadPreset")
+              onClicked: root.applyPreset(modelData.key)
+            }
+            Button {
+              id: presetDeleteBtn
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              iconText: "󰅙"
+              tooltipText: strings.t("action.deletePreset")
+              onClicked: root.deletePreset(modelData.key)
+            }
+          }
         }
 
         PanelSectionHeader {

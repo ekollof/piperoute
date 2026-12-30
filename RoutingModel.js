@@ -116,6 +116,48 @@ function layoutColumn(node) {
   return 1
 }
 
+/** Stable store key for a preset display name typed by the user. */
+function presetKey(name) {
+  var key = safeLabel(name, 40).toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+  return key || "preset"
+}
+
+/**
+ * Project the stored preset collection to bounded rows for the UI. The store
+ * schema cannot describe dynamic keys, so every field is checked here again:
+ * names are plain bounded text, counts are capped, and malformed entries are
+ * dropped instead of thrown into a delegate.
+ */
+function presetList(storeValue) {
+  var presets = storeValue && storeValue.presets && typeof storeValue.presets === "object"
+    ? storeValue.presets : {}
+  var keys = Object.keys(presets).slice(0, 32)
+  var rows = []
+  var seen = {}
+  for (var i = 0; i < keys.length; i++) {
+    var key = String(keys[i] || "").slice(0, 80)
+    if (!key || seen[key]) continue
+    var entry = presets[keys[i]]
+    if (!entry || typeof entry !== "object") continue
+    var snapshot = entry.snapshot && typeof entry.snapshot === "object" ? entry.snapshot : entry
+    var links = snapshot && Array.isArray(snapshot.links) ? snapshot.links.length : 0
+    var savedAt = Number(entry.savedAt)
+    if (!isFinite(savedAt) || savedAt < 0) savedAt = 0
+    seen[key] = true
+    rows.push({
+      key: key,
+      name: safeLabel(entry.name || key, 40) || key,
+      savedAt: savedAt,
+      links: Math.min(links, 128)
+    })
+  }
+  rows.sort(function(a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0 })
+  return rows
+}
+
 function glyph(kind) {
   if (kind === "sink" || kind === "playback") return "󰓃" // volume / speaker
   if (kind === "source" || kind === "capture") return "󰍬" // microphone
@@ -132,6 +174,6 @@ if (typeof module !== "undefined") {
   module.exports = {
     safeLabel: safeLabel, safeToken: safeToken, nodeKind: nodeKind, row: row,
     rows: rows, nodeById: nodeById, routeOf: routeOf, layoutColumn: layoutColumn,
-    glyph: glyph, findRow: findRow
+    presetKey: presetKey, presetList: presetList, glyph: glyph, findRow: findRow
   }
 }

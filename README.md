@@ -42,8 +42,14 @@ A full-screen canvas on the monitor you clicked, with:
 - **Pan** by dragging empty canvas, by scrolling (Shift for horizontal), or
   with the arrow keys.
 - **Click the × at a cable's midpoint** to remove that link.
-- **Toolbar** — Refresh, `+ Virtual output`, `+ Virtual input`, Close. `R`
-  refreshes, `Esc` closes.
+- **Presets** — save the current patch under a name, load it later, or delete
+  it. Loading makes the patch match the saved one: missing links are created,
+  links not in the setup are removed, missing `pr_*` virtual devices are
+  recreated, and the saved default sink/source are restored when they resolve
+  uniquely. Unavailable endpoints are skipped; ambiguous endpoints are refused
+  rather than guessed.
+- **Toolbar** — Presets, Refresh, `+ Virtual output`, `+ Virtual input`, Close.
+  `R` refreshes, `Esc` closes.
 - **Updates** — the canvas re-reads the graph immediately when Quickshell's
   native PipeWire model reports a node or link change (debounced so a burst is
   one read), plus a 5-second safety poll for changes that model doesn't signal
@@ -58,6 +64,7 @@ menu still handles audio devices and streams only.
 ### Compact menu (right click)
 
 - Create/remove virtual outputs and inputs.
+- Load or delete saved patches.
 - Set the default output and input.
 - Route individual playback/capture streams to a chosen device.
 - A shortcut button to open the graphical patchbay.
@@ -72,6 +79,12 @@ menu still handles audio devices and streams only.
   the exact port names and link ids), and writes with the installed PipeWire
   tools: `pw-link` to connect/disconnect ports, `pw-cli` to create/destroy
   virtual nodes, `wpctl` for defaults and `pactl` for moving streams.
+- Saved patches are captured by the helper as stable endpoint identities
+  (node name, port name, direction, media class, object path and application),
+  never as session-local ids. Applying a patch resolves every endpoint against
+  the live graph first, recreates missing `pr_*` virtual devices, and only
+  then connects or disconnects by exact port/link ids. Presets are kept in the
+  plugin's private Store file (`presets.json`, capped by the Store block).
 - Every external value is validated, commands are spawned from argv (never a
   shell), and output is bounded. Node-derived text is sanitised before display
   (`Text.PlainText` everywhere). Live `PwNode` objects are never held by a
@@ -155,8 +168,10 @@ the installed PipeWire CLI tools.
 omarchy plugin remove io.github.ekollof.piperoute
 ```
 
-The plugin keeps no state of its own. Virtual devices it created remain in the
-PipeWire graph until removed (with the canvas toolbar, the compact menu, or
+Saved patches are kept in the plugin's private state directory
+(`~/.local/state/io.github.ekollof.piperoute/presets.json`). Remove that
+directory to delete them. Virtual devices it created remain in the PipeWire
+graph until removed (with the canvas toolbar, the compact menu, or
 `pw-cli destroy`).
 
 ## Access and security model
@@ -175,10 +190,13 @@ boundary matters:
   argv arrays. It never uses a shell or any privilege-escalation tool, and adds
   no privilege: everything it does is what the user can already do with those
   tools.
-- **What is written.** Nothing. The plugin has no settings, state or cache
-  files. It changes only the live PipeWire graph. Virtual devices it creates
-  are ordinary PipeWire nodes and can be removed from the canvas; once the
-  plugin is removed, destroy any that remain with `pw-cli destroy`.
+- **What is written.** Only saved patches, in one private Store file
+  (`presets.json` under `~/.local/state/io.github.ekollof.piperoute/`, mode
+  0700/0600), plus changes to the live PipeWire graph. The file contains patch
+  endpoint names and defaults, no credentials. Virtual devices it creates are
+  ordinary PipeWire nodes and can be removed from the canvas; once the plugin
+  is removed, destroy any that remain with `pw-cli destroy` and delete the
+  state directory to remove saved patches.
 - **What is trusted.** Node, port and error text from PipeWire is treated as
   untrusted: sanitised, bounded, and rendered with `Text.PlainText` in every
   sink. There are no credentials, tokens, telemetry or network requests, and

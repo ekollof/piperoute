@@ -104,6 +104,68 @@ assert len(calls) == 1, "only the valid pair reached pw-link"
 ctl.dump_json = original_dump
 ctl.run = original_run
 
+# Patch snapshots use stable endpoint identity, not session-local ids, so a
+# setup can be loaded after a restart. Ambiguous endpoints refuse to guess.
+snapshot = ctl.build_snapshot(dump)
+assert snapshot["version"] == 1
+assert snapshot["links"] == [{
+    "out": {"node": "Brave", "port": "output_FL", "dir": "out",
+            "mediaClass": "Stream/Output/Audio", "path": "", "app": ""},
+    "in": {"node": "alsa_output.usb-UMC", "port": "playback_FL", "dir": "in",
+           "mediaClass": "Audio/Sink", "path": "", "app": ""},
+}], snapshot["links"]
+assert snapshot["virtualNodes"] == []
+assert snapshot["defaults"] == {"sink": "", "source": ""}
+assert ctl.validate_snapshot(snapshot) == snapshot
+
+with_metadata = dump + [{"id": 40, "type": "PipeWire:Interface:Metadata", "metadata": [
+    {"subject": 0, "key": "default.audio.sink", "value": {"name": "alsa_output.usb-UMC"}},
+    {"subject": 0, "key": "default.audio.source", "value": "mic"},
+]}]
+assert ctl.build_snapshot(with_metadata)["defaults"] == {
+    "sink": "alsa_output.usb-UMC", "source": "mic"}
+
+plan = ctl.plan_apply(snapshot, dump)
+assert plan["desired"] == [("22", "20")]
+assert plan["missing"] == [] and plan["extra"] == [] and plan["skipped"] == 0
+
+without_stream_port = [obj for obj in dump if obj.get("id") != 22]
+missing_plan = ctl.plan_apply(snapshot, without_stream_port)
+assert missing_plan["desired"] == [] and missing_plan["skipped"] == 1
+
+ambiguous_dump = dump + [
+    {"id": 16, "type": "PipeWire:Interface:Node", "info": {"props": {
+        "node.name": "Brave", "media.class": "Stream/Output/Audio"}}},
+    {"id": 29, "type": "PipeWire:Interface:Port", "info": {"props": {
+        "node.id": 16, "port.name": "output_FL", "port.direction": "out"}}},
+]
+try:
+    ctl.plan_apply(snapshot, ambiguous_dump)
+    raise AssertionError("ambiguous endpoint was resolved")
+except ctl.SnapshotAmbiguous:
+    pass
+
+stored = {"version": 1, "presets": {"demo": {
+    "name": "Demo", "savedAt": 1, "snapshot": snapshot}}}
+original_read = ctl.read_presets_from_store
+ctl.read_presets_from_store = lambda: (stored, "")
+calls = []
+ctl.run = lambda argv: (calls.append(argv) or (True, "", ""))
+with contextlib.redirect_stdout(io.StringIO()):
+    ctl.dump_json = lambda: (dump, "")
+    assert ctl.cmd_apply_snapshot(["demo"]) == 0
+    assert calls == [], "already-applied patch makes no calls"
+    ctl.dump_json = lambda: ([obj for obj in dump if obj.get("id") != 30], "")
+    assert ctl.cmd_apply_snapshot(["demo"]) == 0
+    assert calls == [[ctl.PW_LINK, "22", "20"]]
+    calls.clear()
+    ctl.dump_json = lambda: (ambiguous_dump, "")
+    assert ctl.cmd_apply_snapshot(["demo"]) == 1
+    assert calls == [], "ambiguous endpoints are refused before any change"
+ctl.read_presets_from_store = original_read
+ctl.dump_json = original_dump
+ctl.run = original_run
+
 # A node this plugin created is reported as managed and tagged as virtual.
 dump.append({"id": 13, "type": "PipeWire:Interface:Node", "info": {"props": {
     "node.name": "pr_node_abcd", "media.class": "Audio/Sink",

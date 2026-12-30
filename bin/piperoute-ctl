@@ -7,7 +7,9 @@ pw-link, wpctl and pactl, all part of a normal PipeWire install.
 
 Commands (one short line of stdout; exit 0 on success, 1 on failure):
   graph                                JSON: ports, links, managed virtual nodes
-  connect <out-port> <in-port>         create a PipeWire link between two ports
+  snapshot                             JSON: current patch as a storable preset
+  apply-snapshot <preset-key>          load a preset from the plugin Store file
+  connect <out-port-id> <in-port-id>   create a link between exact port ids
   disconnect <link-id>                 remove a link
   create-node <sink|source> [label]    create a virtual node, print "ok <id> <name>"
   destroy <node-id>                    remove a node this plugin created (pr_*)
@@ -19,6 +21,8 @@ Every value is validated before it reaches an argv. Programs are spawned with
 argv only, never a shell; output and input sizes are bounded.
 """
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -47,6 +51,22 @@ MAX_GRAPH_BYTES = 900000
 MAX_BYTES = 8000000
 TIMEOUT = 10
 
+PLUGIN_ID = "io.github.ekollof.piperoute"
+STORE_NAME = "presets.json"
+MAX_STORE_BYTES = 1048576
+MAX_SNAPSHOT_LINKS = 128
+MAX_SNAPSHOT_VIRTUALS = 48
+PRESET_STORE_SCHEMA = {
+    "type": "object",
+    "required": ["version", "presets"],
+    "additionalProperties": False,
+    "properties": {
+        "version": {"type": "integer", "minimum": 1, "maximum": 1},
+        "presets": {"type": "object", "maxProperties": 32},
+    },
+}
+ENDPOINT_FIELDS = {"node", "port", "dir", "mediaClass", "path", "app"}
+
 
 def safe_text(value):
     """Short, printable, markup-free text for display or error output.
@@ -58,6 +78,13 @@ def safe_text(value):
     for char in "<>&":
         text = text.replace(char, " ")
     return " ".join(text.split())[:240]
+
+
+def bound_text(value, limit):
+    """Bound an identity string for matching. Unlike safe_text this keeps
+    markup characters: the value is compared, never executed or displayed."""
+    text = "".join(ch if ch.isprintable() else " " for ch in str(value or ""))
+    return " ".join(text.split())[:limit]
 
 
 def fail(reason):
@@ -276,6 +303,434 @@ def cmd_graph(_args):
     return 0
 
 
+class SnapshotError(Exception):
+    pass
+
+
+class SnapshotAmbiguous(SnapshotError):
+    pass
+
+
+def graph_indexes(objects):
+    """Index raw pw-dump objects by id for snapshot building and resolution."""
+    nodes = {}
+    ports = {}
+    links = []
+    for obj in objects or []:
+        if not isinstance(obj, dict):
+            continue
+        otype = obj.get("type")
+        props = (obj.get("info") or {}).get("props") or {}
+        oid = str(obj.get("id", ""))
+        if otype == "PipeWire:Interface:Node":
+            nodes[oid] = {
+                "id": oid,
+                "name": bound_text(props.get("node.name"), 200),
+                "mediaClass": bound_text(props.get("media.class"), 60),
+                "app": bound_text(
+                    props.get("application.process.binary") or props.get("application.name"), 120),
+            }
+        elif otype == "PipeWire:Interface:Port":
+            ports[oid] = {
+                "id": oid,
+                "nodeId": str(props.get("node.id", "")),
+                "port": bound_text(props.get("port.name"), 200),
+                "dir": bound_text(props.get("port.direction"), 10),
+                "path": bound_text(props.get("object.path"), 160),
+            }
+    for obj in objects or []:
+        if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Link":
+            continue
+        props = (obj.get("info") or {}).get("props") or {}
+        links.append({
+            "id": str(obj.get("id", "")),
+            "out": str(props.get("link.output.port", "")),
+            "in": str(props.get("link.input.port", "")),
+        })
+    return nodes, ports, links
+
+
+def is_patch_node(node):
+    return bool(node) and ("Audio" in node["mediaClass"] or "Midi" in node["mediaClass"])
+
+
+def endpoint_of(port, node):
+    return {
+        "node": node["name"],
+        "port": port["port"],
+        "dir": port["dir"],
+        "mediaClass": node["mediaClass"],
+        "path": port["path"],
+        "app": node["app"],
+    }
+
+
+def metadata_default(objects, key):
+    for obj in objects or []:
+        if not isinstance(obj, dict) or "Metadata" not in str(obj.get("type", "")):
+            continue
+        for entry in obj.get("metadata") or []:
+            if entry.get("key") != key:
+                continue
+            value = entry.get("value")
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    return bound_text(value, 200)
+            if isinstance(value, dict):
+                return bound_text(value.get("name"), 200)
+            return ""
+    return ""
+
+
+def build_snapshot(objects):
+    """Capture the current patch in stable terms, not session-local ids."""
+    nodes, ports, links = graph_indexes(objects)
+    snap_links = []
+    for link in links:
+        out = ports.get(link["out"])
+        inn = ports.get(link["in"])
+        if not out or not inn:
+            continue
+        out_node = nodes.get(out["nodeId"])
+        in_node = nodes.get(inn["nodeId"])
+        if not is_patch_node(out_node) or not is_patch_node(in_node):
+            continue
+        snap_links.append({"out": endpoint_of(out, out_node), "in": endpoint_of(inn, in_node)})
+        if len(snap_links) >= MAX_SNAPSHOT_LINKS:
+            break
+
+    virtuals = []
+    for node in nodes.values():
+        if MANAGED_RE.match(node["name"]) and node["mediaClass"] in ("Audio/Sink", "Audio/Source"):
+            virtuals.append({"name": node["name"], "mediaClass": node["mediaClass"]})
+        if len(virtuals) >= MAX_SNAPSHOT_VIRTUALS:
+            break
+
+    return {
+        "version": 1,
+        "links": snap_links,
+        "virtualNodes": virtuals,
+        "defaults": {
+            "sink": metadata_default(objects, "default.audio.sink"),
+            "source": metadata_default(objects, "default.audio.source"),
+        },
+    }
+
+
+def validate_snapshot(data):
+    """Normalize and bound a stored snapshot, or raise SnapshotError."""
+    if not isinstance(data, dict) or set(data) != {"version", "links", "virtualNodes", "defaults"}:
+        raise SnapshotError("invalid preset")
+    if data.get("version") != 1:
+        raise SnapshotError("unsupported preset version")
+    if not isinstance(data["links"], list) or len(data["links"]) > MAX_SNAPSHOT_LINKS:
+        raise SnapshotError("preset links are invalid")
+    if not isinstance(data["virtualNodes"], list) or len(data["virtualNodes"]) > MAX_SNAPSHOT_VIRTUALS:
+        raise SnapshotError("preset virtual nodes are invalid")
+    if not isinstance(data["defaults"], dict) or set(data["defaults"]) != {"sink", "source"}:
+        raise SnapshotError("preset defaults are invalid")
+
+    def endpoint(value, direction):
+        if not isinstance(value, dict) or set(value) != ENDPOINT_FIELDS:
+            raise SnapshotError("preset endpoint is invalid")
+        if value.get("dir") != direction:
+            raise SnapshotError("preset endpoint direction is invalid")
+        limits = {"node": 200, "port": 200, "dir": 10, "mediaClass": 60, "path": 160, "app": 120}
+        out = {}
+        for field, limit in limits.items():
+            if not isinstance(value.get(field), str) or len(value[field]) > limit:
+                raise SnapshotError("preset endpoint is invalid")
+            out[field] = bound_text(value[field], limit)
+        if not out["node"] or not out["port"]:
+            raise SnapshotError("preset endpoint is incomplete")
+        return out
+
+    links = []
+    for entry in data["links"]:
+        if not isinstance(entry, dict) or set(entry) != {"out", "in"}:
+            raise SnapshotError("preset link is invalid")
+        links.append({"out": endpoint(entry["out"], "out"), "in": endpoint(entry["in"], "in")})
+
+    virtuals = []
+    for entry in data["virtualNodes"]:
+        if not isinstance(entry, dict) or set(entry) != {"name", "mediaClass"}:
+            raise SnapshotError("preset virtual node is invalid")
+        name = bound_text(entry.get("name"), 200)
+        media_class = bound_text(entry.get("mediaClass"), 60)
+        if not MANAGED_RE.match(name) or media_class not in ("Audio/Sink", "Audio/Source"):
+            raise SnapshotError("preset virtual node is invalid")
+        virtuals.append({"name": name, "mediaClass": media_class})
+
+    defaults = {}
+    for field in ("sink", "source"):
+        value = data["defaults"].get(field)
+        if not isinstance(value, str) or len(value) > 200:
+            raise SnapshotError("preset defaults are invalid")
+        defaults[field] = bound_text(value, 200)
+
+    return {"version": 1, "links": links, "virtualNodes": virtuals, "defaults": defaults}
+
+
+def endpoint_label(endpoint):
+    return safe_text((endpoint.get("app") or endpoint.get("node") or "?") + ":" + (endpoint.get("port") or "?"))
+
+
+def resolve_endpoint(endpoint, candidates):
+    matches = [
+        port for port in candidates
+        if port["node"] == endpoint["node"] and port["port"] == endpoint["port"] and port["dir"] == endpoint["dir"]
+    ]
+    # Narrow with the stable discriminators we stored, when they still match.
+    # An empty narrowing is ignored rather than turned into a wrong guess: if
+    # more than one candidate remains at the end, the caller refuses it.
+    for field in ("mediaClass", "path", "app"):
+        wanted = endpoint.get(field, "")
+        if wanted:
+            narrowed = [port for port in matches if port[field] == wanted]
+            if narrowed:
+                matches = narrowed
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise SnapshotError("missing endpoint " + endpoint_label(endpoint))
+    raise SnapshotAmbiguous("ambiguous endpoint " + endpoint_label(endpoint))
+
+
+def plan_apply(snapshot, objects):
+    """Resolve a snapshot against the live graph without changing anything."""
+    nodes, ports, links = graph_indexes(objects)
+    candidates = []
+    for port in ports.values():
+        node = nodes.get(port["nodeId"])
+        if not node or not is_patch_node(node):
+            continue
+        candidate = dict(port)
+        candidate["node"] = node["name"]
+        candidate["mediaClass"] = node["mediaClass"]
+        candidate["app"] = node["app"]
+        candidates.append(candidate)
+
+    desired = []
+    desired_set = set()
+    skipped = 0
+    for entry in snapshot["links"]:
+        try:
+            out = resolve_endpoint(entry["out"], candidates)
+            inn = resolve_endpoint(entry["in"], candidates)
+        except SnapshotAmbiguous:
+            raise
+        except SnapshotError:
+            skipped += 1
+            continue
+        pair = (out["id"], inn["id"])
+        if pair not in desired_set:
+            desired_set.add(pair)
+            desired.append(pair)
+
+    current = []
+    current_set = set()
+    for link in links:
+        out = ports.get(link["out"])
+        inn = ports.get(link["in"])
+        if not out or not inn:
+            continue
+        if not is_patch_node(nodes.get(out["nodeId"])) or not is_patch_node(nodes.get(inn["nodeId"])):
+            continue
+        pair = (out["id"], inn["id"])
+        current.append((link["id"], pair))
+        current_set.add(pair)
+
+    return {
+        "desired": desired,
+        "desiredSet": desired_set,
+        "currentSet": current_set,
+        "extra": [link_id for link_id, pair in current if pair not in desired_set],
+        "missing": [pair for pair in desired if pair not in current_set],
+        "skipped": skipped,
+    }
+
+
+def resolve_default(name, objects, kind):
+    if not name:
+        return None
+    nodes, _ports, _links = graph_indexes(objects)
+    wanted = "Audio/Sink" if kind == "sink" else "Audio/Source"
+    matches = [node["id"] for node in nodes.values()
+               if node["name"] == name and node["mediaClass"] == wanted]
+    return matches[0] if len(matches) == 1 else None
+
+
+def load_store_helper():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(root, "omakit", "store-helper.py")
+    loader = importlib.machinery.SourceFileLoader("piperoute_store_helper", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def read_presets_from_store():
+    try:
+        helper = load_store_helper()
+    except Exception as exc:  # a missing/corrupt block must not touch routing
+        return None, "store helper unavailable: %s" % exc
+    opts = {
+        "op": "read",
+        "kind": "state",
+        "plugin": PLUGIN_ID,
+        "name": STORE_NAME,
+        "max_bytes": str(MAX_STORE_BYTES),
+        "schema": json.dumps(PRESET_STORE_SCHEMA, separators=(",", ":")),
+    }
+    result = helper.result_of(opts, os.environ)
+    if result.get("state") == "missing":
+        return None, "no saved presets"
+    if result.get("state") != "ok":
+        return None, safe_text(result.get("reason") or result.get("state") or "store read failed")
+    value = result.get("value")
+    if not isinstance(value, dict) or set(value) != {"version", "presets"} or value.get("version") != 1:
+        return None, "invalid preset store"
+    if not isinstance(value.get("presets"), dict) or len(value["presets"]) > 32:
+        return None, "invalid preset store"
+    return value, ""
+
+
+def find_node_with_ports(name, dump_fn):
+    """Wait briefly for a fresh node to gain ports; return its id or ''."""
+    deadline = time.time() + 2.0
+    found = ""
+    while True:
+        objects, _reason = dump_fn()
+        if objects:
+            for obj in objects:
+                if obj.get("type") != "PipeWire:Interface:Node":
+                    continue
+                props = (obj.get("info") or {}).get("props") or {}
+                if str(props.get("node.name") or "") != name:
+                    continue
+                found = str(obj.get("id", ""))
+                has_port = any(
+                    candidate.get("type") == "PipeWire:Interface:Port"
+                    and str(((candidate.get("info") or {}).get("props") or {}).get("node.id", "")) == found
+                    for candidate in objects
+                )
+                if has_port:
+                    return found
+        if time.time() >= deadline:
+            return found
+        time.sleep(0.1)
+
+
+def create_virtual_node(name, media_class, runner=None):
+    """Create one pr_* node by exact name. Returns (ok, reason, node_id)."""
+    runner = runner or run
+    if not MANAGED_RE.match(name) or media_class not in ("Audio/Sink", "Audio/Source"):
+        return False, "invalid virtual node", ""
+    props = ("{ factory.name=support.null-audio-sink node.name=%s "
+             "node.description=%s media.class=%s object.linger=true "
+             "audio.position=[FL FR] }" % (name, name, media_class))
+    ok, reason, _out = runner([PW_CLI, "create-node", "adapter", props])
+    if not ok:
+        return False, reason, ""
+    node_id = find_node_with_ports(name, dump_json)
+    if node_id:
+        return True, "", node_id
+    return False, "node created but not found in graph", ""
+
+
+def cmd_snapshot(args):
+    if args:
+        return fail("usage: snapshot")
+    objects, reason = dump_json()
+    if objects is None:
+        return fail(reason)
+    payload = json.dumps(build_snapshot(objects), separators=(",", ":"))
+    if len(payload) > MAX_GRAPH_BYTES:
+        return fail("snapshot payload too large")
+    print(payload)
+    return 0
+
+
+def cmd_apply_snapshot(args):
+    if len(args) != 1 or not re.match(r"^[a-z0-9_-]{1,40}$", args[0]):
+        return fail("usage: apply-snapshot <preset-key>")
+    store_value, reason = read_presets_from_store()
+    if store_value is None:
+        return fail(reason)
+    entry = store_value.get("presets", {}).get(args[0])
+    if not isinstance(entry, dict):
+        return fail("preset not found")
+    try:
+        snapshot = validate_snapshot(entry.get("snapshot", entry))
+    except SnapshotError as exc:
+        return fail(str(exc))
+
+    objects, reason = dump_json()
+    if objects is None:
+        return fail(reason)
+    nodes, _ports, _links = graph_indexes(objects)
+    current_names = {node["name"] for node in nodes.values()}
+
+    # Recreate virtual devices this plugin owns when they are missing. Only
+    # pr_* Audio/Sink or Audio/Source nodes are ever created, and by exact
+    # saved name, so a stored file cannot make us invent arbitrary nodes.
+    wanted_virtuals = {}
+    for virtual in snapshot["virtualNodes"]:
+        wanted_virtuals[virtual["name"]] = virtual["mediaClass"]
+    for link in snapshot["links"]:
+        for endpoint in (link["out"], link["in"]):
+            if MANAGED_RE.match(endpoint["node"]) and endpoint["mediaClass"] in ("Audio/Sink", "Audio/Source"):
+                wanted_virtuals.setdefault(endpoint["node"], endpoint["mediaClass"])
+    created = False
+    for name, media_class in sorted(wanted_virtuals.items()):
+        if name in current_names:
+            continue
+        ok, _reason, _node_id = create_virtual_node(name, media_class)
+        created = created or ok
+    if created:
+        objects, reason = dump_json()
+        if objects is None:
+            return fail(reason)
+
+    try:
+        plan = plan_apply(snapshot, objects)
+    except SnapshotAmbiguous as exc:
+        return fail(str(exc))
+
+    removed = 0
+    applied = 0
+    failures = []
+    for link_id in plan["extra"]:
+        ok, reason, _out = run([PW_LINK, "-d", link_id])
+        if ok:
+            removed += 1
+        else:
+            failures.append(reason)
+    for out_id, in_id in plan["missing"]:
+        ok, reason, _out = run([PW_LINK, out_id, in_id])
+        if ok:
+            applied += 1
+        else:
+            failures.append(reason)
+
+    defaults_done = 0
+    for field in ("sink", "source"):
+        node_id = resolve_default(snapshot["defaults"].get(field, ""), objects, field)
+        if node_id:
+            ok, _reason, _out = run([WPCTL, "set-default", node_id])
+            if ok:
+                defaults_done += 1
+
+    if failures:
+        return fail("partial apply: " + failures[0])
+    print("ok applied=%d skipped=%d removed=%d defaults=%d" % (
+        len(plan["desired"]), plan["skipped"], removed, defaults_done))
+    return 0
+
+
 def port_by_id(objects, port_id):
     for obj in objects:
         if obj.get("type") != "PipeWire:Interface:Port":
@@ -321,43 +776,11 @@ def cmd_create_node(args):
         label = args[1]
     name = "pr_" + label + "_" + secrets.token_hex(2)
     media_class = "Audio/Sink" if args[0] == "sink" else "Audio/Source"
-    props = ("{ factory.name=support.null-audio-sink node.name=%s "
-             "node.description=%s media.class=%s object.linger=true "
-             "audio.position=[FL FR] }" % (name, name, media_class))
-    ok, reason, _ = run([PW_CLI, "create-node", "adapter", props])
+    ok, reason, node_id = create_virtual_node(name, media_class)
     if not ok:
         return fail(reason)
-
-    # A fresh node shows up in pw-dump before its ports do. Returning at that
-    # moment makes the canvas draw nothing (nodes without ports are skipped),
-    # so wait briefly until the node has at least one port. Bounded, because
-    # the Run block has a hard deadline.
-    deadline = time.time() + 2.0
-    found = ""
-    while True:
-        objects, _ = dump_json()
-        if objects:
-            for obj in objects:
-                props2 = (obj.get("info") or {}).get("props") or {}
-                if str(props2.get("node.name") or "") != name:
-                    continue
-                node_id = str(obj.get("id", "?"))
-                found = node_id
-                has_port = any(
-                    candidate.get("type") == "PipeWire:Interface:Port"
-                    and str(((candidate.get("info") or {}).get("props") or {}).get("node.id", "")) == node_id
-                    for candidate in objects
-                )
-                if has_port:
-                    print("ok %s %s" % (node_id, name))
-                    return 0
-        if time.time() >= deadline:
-            break
-        time.sleep(0.1)
-    if found:
-        print("ok %s %s" % (found, name))
-        return 0
-    return fail("node created but not found in graph")
+    print("ok %s %s" % (node_id, name))
+    return 0
 
 
 def cmd_destroy(args):
@@ -456,6 +879,8 @@ def main():
     command, args = sys.argv[1], sys.argv[2:]
     handlers = {
         "graph": cmd_graph,
+        "snapshot": cmd_snapshot,
+        "apply-snapshot": cmd_apply_snapshot,
         "connect": cmd_connect,
         "disconnect": cmd_disconnect,
         "create-node": cmd_create_node,

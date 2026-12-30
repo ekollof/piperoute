@@ -47,4 +47,19 @@ assert.equal(M.layoutColumn({ inputs: [{ id: '1' }], outputs: [{ id: '2' }] }), 
 assert.equal(M.layoutColumn({ inputs: [{ id: '1' }], outputs: [] }), 2, 'consumers right')
 assert.equal(M.layoutColumn({ inputs: [], outputs: [] }), 1, 'portless middle')
 
+// Preset keys and list projection stay bounded and markup-free.
+assert.equal(M.presetKey('Studio <Live>'), 'studio-live')
+assert.equal(M.presetKey('!!!'), 'preset')
+assert.deepEqual(M.presetList({
+  version: 1,
+  presets: {
+    b: { name: 'B <x>', savedAt: 2, snapshot: { links: [1, 2] } },
+    a: { name: 'A', savedAt: 'bad', snapshot: { links: [] } },
+    bad: null
+  }
+}), [
+  { key: 'a', name: 'A', savedAt: 0, links: 0 },
+  { key: 'b', name: 'B x', savedAt: 2, links: 2 }
+])
+
 console.log('model tests passed')

@@ -20,12 +20,20 @@ PanelWindow {
   id: win
   property bool opened: false
   property var graph: ({ nodes: [], links: [], managed: [] })
+  property var presets: []
+  property bool presetsOpen: false
+  property bool saveOverwriteArmed: false
+  property string presetNotice: ""
   property string statusText: ""
   property string errorText: ""
 
   signal closeRequested()
   signal actionRequested(string action, var args)
   signal refreshRequested()
+  signal presetsRequested()
+  signal savePresetRequested(string name)
+  signal loadPresetRequested(string key)
+  signal deletePresetRequested(string key)
 
   // Semantic theme roles, so the patchbay follows every Omarchy theme and the
   // light/dark switch without a second palette. `background` is the scrim,
@@ -370,6 +378,14 @@ PanelWindow {
       anchors.margins: 12
       spacing: 8
 
+      Button {
+        text: strings.t("action.presets")
+        selected: win.presetsOpen
+        onClicked: {
+          win.presetsOpen = !win.presetsOpen
+          if (win.presetsOpen) win.presetsRequested()
+        }
+      }
       Button { text: strings.t("action.refresh"); onClicked: win.refreshRequested() }
       Button { text: strings.t("action.createSink"); onClicked: win.actionRequested("create-node", ["sink"]) }
       Button { text: strings.t("action.createSource"); onClicked: win.actionRequested("create-node", ["source"]) }
@@ -418,6 +434,134 @@ PanelWindow {
       color: win.onScrimDim
       font.family: Style.font.family
       font.pixelSize: Style.font.caption
+    }
+
+    Rectangle {
+      id: presetPanel
+      anchors.left: parent.left
+      anchors.top: parent.top
+      anchors.margins: 12
+      anchors.topMargin: 58
+      width: Math.min(parent.width - 24, 560)
+      z: 20
+      visible: win.presetsOpen
+      height: presetColumn.implicitHeight + 24
+      radius: 10
+      color: Util.alpha(win.boxFill, 0.97)
+      border.color: win.boxBorder
+      border.width: 1
+
+      MouseArea { anchors.fill: parent; onClicked: {} }
+
+      Column {
+        id: presetColumn
+        anchors.fill: parent
+        anchors.margins: 12
+        spacing: Style.space(6)
+
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          text: strings.t("section.presets").arg(win.presets.length)
+          color: win.onScrim
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          font.bold: true
+        }
+
+        Row {
+          width: parent.width
+          spacing: Style.space(6)
+
+          TextField {
+            id: presetNameField
+            width: parent.width - savePresetBtn.width - parent.spacing
+            placeholderText: strings.t("preset.namePlaceholder")
+            onTextChanged: { win.saveOverwriteArmed = false; win.presetNotice = "" }
+            Keys.onEscapePressed: win.presetsOpen = false
+            Keys.onReturnPressed: savePresetBtn.clicked()
+          }
+          Button {
+            id: savePresetBtn
+            text: strings.t("action.savePreset")
+            onClicked: {
+              var name = presetNameField.text.trim()
+              if (!name) { win.presetNotice = strings.t("preset.enterName"); return }
+              var key = Model.presetKey(name)
+              var exists = false
+              for (var i = 0; i < win.presets.length; i++) {
+                if (win.presets[i].key === key) { exists = true; break }
+              }
+              if (exists && !win.saveOverwriteArmed) {
+                win.saveOverwriteArmed = true
+                win.presetNotice = strings.t("preset.overwrite")
+                return
+              }
+              win.saveOverwriteArmed = false
+              win.presetNotice = ""
+              win.savePresetRequested(name)
+            }
+          }
+        }
+
+        Text {
+          width: parent.width
+          visible: win.presetNotice !== ""
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          text: win.presetNotice
+          color: win.onScrimDim
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        Text {
+          width: parent.width
+          visible: win.presets.length === 0
+          textFormat: Text.PlainText
+          text: strings.t("preset.none")
+          color: win.onScrimDim
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        Repeater {
+          model: win.presets
+          delegate: Item {
+            width: presetColumn.width
+            height: Math.max(presetCanvasText.implicitHeight, presetLoadButton.implicitHeight, presetDeleteButton.implicitHeight)
+
+            Text {
+              id: presetCanvasText
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              width: parent.width - presetLoadButton.width - presetDeleteButton.width - Style.space(12)
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              text: modelData.name + "  ·  " + strings.t("preset.links").arg(modelData.links)
+              color: win.onScrim
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            Button {
+              id: presetLoadButton
+              anchors.right: presetDeleteButton.left
+              anchors.rightMargin: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              text: strings.t("action.loadPreset")
+              onClicked: win.loadPresetRequested(modelData.key)
+            }
+            Button {
+              id: presetDeleteButton
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              iconText: "󰅙"
+              tooltipText: strings.t("action.deletePreset")
+              onClicked: win.deletePresetRequested(modelData.key)
+            }
+          }
+        }
+      }
     }
 
     Flickable {
